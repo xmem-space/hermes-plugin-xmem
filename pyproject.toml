@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hermes-plugin-xmem"
+version = "0.1.0"
+description = "xmem memory provider plugin for Hermes Agent — graph-based long-term memory with workspace deep-scan, GraphRAG, and auto-capture."
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "psifactory LLC", email = "hello@psifactory.io" }]
+requires-python = ">=3.10"
+keywords = ["hermes", "hermes-agent", "ai-agent", "memory", "graphrag", "xmem"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Software Development :: Libraries :: Python Modules",
+]
+# No runtime deps: client uses stdlib urllib (matches byterover/mem0 style).
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=7", "ruff>=0.4"]
+
+[project.urls]
+Homepage = "https://xmem.space"
+Repository = "https://github.com/xmem-space/hermes-plugin-xmem"
+Issues = "https://github.com/xmem-space/hermes-plugin-xmem/issues"
+
+[tool.setuptools.packages.find]
+include = ["plugins*"]
