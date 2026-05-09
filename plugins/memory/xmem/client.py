@@ -4,6 +4,21 @@ Thin wrapper around urllib so the plugin has zero non-stdlib runtime
 dependencies (matches Hermes' approach for byterover/mem0). All calls
 are synchronous; the provider invokes them from background threads
 where appropriate.
+
+Endpoints map to the xmem-api server (verified against the live k3s
+``xmem-api`` deployment, May 2026):
+
+    GET  /v1/health
+    POST /v1/memories                  — create a memory
+    GET  /v1/recall/?q=...&agent=...   — BM25 fulltext search
+    POST /v1/graphrag/query            — vector + graph traversal
+    POST /v1/bulletin                  — top-of-mind by topic
+    POST /v1/capture                   — server-side LLM extraction
+    POST /v1/artifacts                 — workspace ingest (idempotent by hash)
+    POST /v1/consolidation/trigger     — dream-mode consolidation
+    POST /v1/maintenance/run-all       — decay/dedup/contradictions report
+
+Auth header: ``Authorization: Bearer <api_key>``.
 """
 
 from __future__ import annotations
@@ -11,13 +26,16 @@ from __future__ import annotations
 import json
 import logging
 import urllib.error
+import urllib.parse
 import urllib.request
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_TIMEOUT = 15  # seconds
 SCAN_TIMEOUT = 60     # workspace ingest can be slow on large repos
+CAPTURE_TIMEOUT = 60  # server-side LLM extraction is the slowest path
+DREAM_TIMEOUT = 120   # consolidation can iterate over many memories
 
 
 class XmemAPIError(Exception):
@@ -47,14 +65,21 @@ class XmemClient:
         path: str,
         body: Optional[Dict[str, Any]] = None,
         *,
+        query: Optional[Dict[str, Any]] = None,
         timeout: Optional[int] = None,
     ) -> Dict[str, Any]:
-        url = f"{self.base_url}{path}"
+        if query:
+            qs_pairs = [(k, str(v)) for k, v in query.items() if v is not None]
+            qs = urllib.parse.urlencode(qs_pairs)
+            full_path = f"{path}?{qs}" if qs else path
+        else:
+            full_path = path
+        url = f"{self.base_url}{full_path}"
         data: Optional[bytes] = None
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Accept": "application/json",
-            "User-Agent": "hermes-plugin-xmem/0.1.0",
+            "User-Agent": "hermes-plugin-xmem/0.1.1",
         }
         if body is not None:
             data = json.dumps(body).encode("utf-8")
@@ -83,75 +108,150 @@ class XmemClient:
     # -- Public surface ------------------------------------------------------
 
     def health(self) -> Dict[str, Any]:
-        return self._request("GET", "/health", timeout=5)
+        """``GET /v1/health`` (also available unversioned at ``/health``)."""
+        return self._request("GET", "/v1/health", timeout=5)
 
-    def remember(self, content: str, *, agent_id: Optional[str] = None,
-                 importance: float = 0.5, tags: Optional[list] = None,
-                 metadata: Optional[dict] = None) -> Dict[str, Any]:
+    def remember(
+        self,
+        content: str,
+        *,
+        agent_id: Optional[str] = None,
+        type: str = "fact",
+        importance: float = 0.5,
+        confidence: float = 1.0,
+        summary: Optional[str] = None,
+        tags: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """``POST /v1/memories`` — create a memory.
+
+        ``type`` is required by the server (e.g. ``fact``, ``decision``,
+        ``preference``, ``note``). ``importance`` is normalized server-side.
+        """
         return self._request("POST", "/v1/memories", {
-            "agentId": agent_id or self.agent_id,
+            "agent": agent_id or self.agent_id,
+            "type": type,
             "content": content,
+            "summary": summary,
             "importance": importance,
+            "confidence": confidence,
             "tags": tags or [],
-            "metadata": metadata or {},
         })
 
-    def recall(self, query: str, *, agent_id: Optional[str] = None,
-               limit: int = 10, mode: str = "semantic") -> Dict[str, Any]:
-        return self._request("POST", "/v1/memories/search", {
-            "agentId": agent_id or self.agent_id,
-            "query": query,
+    def recall(
+        self,
+        query: str,
+        *,
+        agent_id: Optional[str] = None,
+        limit: int = 10,
+        types: Optional[List[str]] = None,
+        min_importance: float = 0.0,
+    ) -> Dict[str, Any]:
+        """``GET /v1/recall/`` — BM25 fulltext search."""
+        params: Dict[str, Any] = {
+            "q": query,
+            "agent": agent_id or self.agent_id,
             "limit": limit,
-            "mode": mode,
-        })
+            "minImportance": min_importance,
+        }
+        if types:
+            params["types"] = ",".join(types)
+        return self._request("GET", "/v1/recall/", query=params)
 
-    def graphrag(self, query: str, *, agent_id: Optional[str] = None,
-                 hops: int = 2, limit: int = 15) -> Dict[str, Any]:
-        return self._request("POST", "/v1/graphrag", {
-            "agentId": agent_id or self.agent_id,
+    def graphrag(
+        self,
+        query: str,
+        *,
+        agent_id: Optional[str] = None,
+        embedding_top_k: int = 5,
+        graph_depth: int = 2,
+        max_results: int = 20,
+    ) -> Dict[str, Any]:
+        """``POST /v1/graphrag/query`` — vector seed + graph traversal."""
+        return self._request("POST", "/v1/graphrag/query", {
             "query": query,
-            "hops": hops,
-            "limit": limit,
+            "agent": agent_id or self.agent_id,
+            "embeddingTopK": embedding_top_k,
+            "graphDepth": graph_depth,
+            "maxResults": max_results,
         })
 
-    def bulletin(self, *, agent_id: Optional[str] = None,
-                 topics: Optional[list] = None) -> Dict[str, Any]:
+    def bulletin(
+        self,
+        topics: List[str],
+        *,
+        agent_id: Optional[str] = None,
+        limit: int = 3,
+    ) -> Dict[str, Any]:
+        """``POST /v1/bulletin`` — top-of-mind memories per topic."""
         return self._request("POST", "/v1/bulletin", {
-            "agentId": agent_id or self.agent_id,
             "topics": topics or [],
+            "agent": agent_id or self.agent_id,
+            "limit": limit,
         })
 
-    def capture(self, user_text: str, assistant_text: str, *,
-                agent_id: Optional[str] = None,
-                session_id: str = "",
-                allow_unsafe_external_content: bool = False) -> Dict[str, Any]:
+    def capture(
+        self,
+        messages: List[Dict[str, str]],
+        *,
+        agent_id: Optional[str] = None,
+        options: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """``POST /v1/capture`` — server-side LLM extraction.
+
+        ``messages`` is a list of ``{"role": "user"|"assistant", "content": "..."}``
+        — single turn or multi-turn. The server runs LLM-driven memory
+        extraction and stores results.
+        """
         return self._request("POST", "/v1/capture", {
-            "agentId": agent_id or self.agent_id,
-            "sessionId": session_id,
-            "user": user_text,
-            "assistant": assistant_text,
-            "allowUnsafeExternalContent": allow_unsafe_external_content,
-        }, timeout=30)
+            "agent": agent_id or self.agent_id,
+            "conversation": {"messages": messages},
+            "options": options or {},
+        }, timeout=CAPTURE_TIMEOUT)
 
-    def ingest_artifact(self, *, path: str, content: str, kind: str,
-                        agent_id: Optional[str] = None,
-                        metadata: Optional[dict] = None) -> Dict[str, Any]:
-        return self._request("POST", "/v1/artifacts", {
-            "agentId": agent_id or self.agent_id,
+    def ingest_artifact(
+        self,
+        *,
+        path: str,
+        content: str,
+        agent_id: Optional[str] = None,
+        tool: str = "hermes-plugin-xmem",
+        timestamp: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """``POST /v1/artifacts`` — workspace deep-scan ingest (idempotent)."""
+        body: Dict[str, Any] = {
+            "agent": agent_id or self.agent_id,
             "path": path,
+            "tool": tool,
             "content": content,
-            "kind": kind,
-            "metadata": metadata or {},
-        }, timeout=SCAN_TIMEOUT)
+        }
+        if timestamp:
+            body["timestamp"] = timestamp
+        return self._request("POST", "/v1/artifacts", body, timeout=SCAN_TIMEOUT)
 
-    def dream(self, *, agent_id: Optional[str] = None) -> Dict[str, Any]:
-        return self._request("POST", "/v1/dream", {
-            "agentId": agent_id or self.agent_id,
-        }, timeout=120)
+    def consolidate(
+        self,
+        *,
+        agent_id: Optional[str] = None,
+        entity: Optional[str] = None,
+        topic: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """``POST /v1/consolidation/trigger`` — dream-mode pass.
 
-    def maintenance(self, *, agent_id: Optional[str] = None,
-                    action: str = "decay") -> Dict[str, Any]:
-        return self._request("POST", "/v1/maintenance", {
-            "agentId": agent_id or self.agent_id,
-            "action": action,
-        }, timeout=60)
+        At least one of ``entity`` or ``topic`` is required by the server.
+        Defaults to a generic ``topic="recent"`` if neither is provided so
+        that the lifecycle hook can call this without arguments.
+        """
+        payload: Dict[str, Any] = {"agent": agent_id or self.agent_id}
+        if entity:
+            payload["entity"] = entity
+        if topic:
+            payload["topic"] = topic
+        if not entity and not topic:
+            payload["topic"] = "recent"
+        return self._request(
+            "POST", "/v1/consolidation/trigger", payload, timeout=DREAM_TIMEOUT,
+        )
+
+    def maintenance_report(self) -> Dict[str, Any]:
+        """``POST /v1/maintenance/run-all`` — decay/dedup/contradictions report."""
+        return self._request("POST", "/v1/maintenance/run-all", {}, timeout=60)

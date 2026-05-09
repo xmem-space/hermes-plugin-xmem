@@ -27,7 +27,6 @@ from tools.registry import tool_error
 
 from plugins.memory.xmem.client import XmemAPIError, XmemClient
 from plugins.memory.xmem.scanner import (
-    classify_kind,
     discover_files,
     read_text_safe,
     relative_to_root,
@@ -328,12 +327,12 @@ class XmemMemoryProvider(MemoryProvider):
         except XmemAPIError as e:
             logger.debug("xmem prefetch failed: %s", e)
             return ""
-        items = res.get("memories") or res.get("results") or []
+        items = res.get("results") or res.get("memories") or []
         if not items:
             return ""
         lines = ["## xmem Recall"]
         for m in items[:8]:
-            content = (m.get("content") or "").strip()
+            content = (m.get("content") or m.get("summary") or "").strip()
             if not content:
                 continue
             score = m.get("score")
@@ -353,11 +352,11 @@ class XmemMemoryProvider(MemoryProvider):
         def _capture():
             try:
                 assert self._client is not None
-                self._client.capture(
-                    user_text=user_content[:8000],
-                    assistant_text=assistant_content[:8000],
-                    session_id=session_id or self._session_id,
-                )
+                msgs = [
+                    {"role": "user", "content": user_content[:8000]},
+                    {"role": "assistant", "content": assistant_content[:8000]},
+                ]
+                self._client.capture(messages=msgs)
             except XmemAPIError as e:
                 logger.debug("xmem capture failed: %s", e)
             except Exception as e:  # noqa: BLE001 — never break the agent loop
@@ -393,9 +392,9 @@ class XmemMemoryProvider(MemoryProvider):
         if not self._client:
             return
         try:
-            self._client.dream()
+            self._client.consolidate(topic="recent")
         except XmemAPIError as e:
-            logger.debug("xmem on_session_end dream failed: %s", e)
+            logger.debug("xmem on_session_end consolidate failed: %s", e)
 
     def on_pre_compress(self, messages: List[Dict[str, Any]]) -> str:
         """Flush condensed turn-buffer to xmem before context compression."""
@@ -416,11 +415,11 @@ class XmemMemoryProvider(MemoryProvider):
         def _flush():
             try:
                 assert self._client is not None
-                self._client.capture(
-                    user_text="[pre-compression]",
-                    assistant_text=text,
-                    session_id=self._session_id,
-                )
+                msgs = [
+                    {"role": "user", "content": "[pre-compression context flush]"},
+                    {"role": "assistant", "content": text},
+                ]
+                self._client.capture(messages=msgs)
             except Exception as e:  # noqa: BLE001
                 logger.debug("xmem pre_compress flush failed: %s", e)
 
@@ -489,8 +488,9 @@ class XmemMemoryProvider(MemoryProvider):
             return tool_error("content is required")
         importance = float(args.get("importance") or 0.5)
         tags = args.get("tags") or []
+        mem_type = args.get("type") or "fact"
         assert self._client is not None
-        res = self._client.remember(content, importance=importance, tags=tags)
+        res = self._client.remember(content, importance=importance, tags=tags, type=mem_type)
         return json.dumps({"result": "stored", "memory": res})
 
     def _tool_recall(self, args: dict) -> str:
@@ -506,14 +506,18 @@ class XmemMemoryProvider(MemoryProvider):
         query = (args.get("query") or "").strip()
         if not query:
             return tool_error("query is required")
-        hops = int(args.get("hops") or 2)
-        limit = int(args.get("limit") or 15)
+        graph_depth = int(args.get("hops") or 2)
+        max_results = int(args.get("limit") or 15)
         assert self._client is not None
-        res = self._client.graphrag(query, hops=hops, limit=limit)
+        res = self._client.graphrag(
+            query,
+            graph_depth=graph_depth,
+            max_results=max_results,
+        )
         return json.dumps(res)
 
     def _tool_bulletin(self, args: dict) -> str:
-        topics = args.get("topics") or []
+        topics = args.get("topics") or ["recent"]
         assert self._client is not None
         res = self._client.bulletin(topics=topics)
         return json.dumps(res)
@@ -527,7 +531,7 @@ class XmemMemoryProvider(MemoryProvider):
 
     def _tool_dream(self) -> str:
         assert self._client is not None
-        res = self._client.dream()
+        res = self._client.consolidate(topic="recent")
         return json.dumps({"result": "consolidated", **(res or {})})
 
     def _tool_health(self) -> str:
@@ -567,12 +571,7 @@ class XmemMemoryProvider(MemoryProvider):
                     self._client.ingest_artifact(
                         path=rel,
                         content=text,
-                        kind=classify_kind(path),
-                        metadata={
-                            "trigger": trigger,
-                            "agent_id": self._agent_id,
-                            "size": len(text),
-                        },
+                        tool=f"hermes-plugin-xmem:{trigger}",
                     )
                     stats["ingested"] += 1
                     count += 1
