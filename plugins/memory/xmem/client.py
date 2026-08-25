@@ -157,6 +157,27 @@ class XmemClient:
             params["types"] = ",".join(types)
         return self._request("GET", "/v1/recall/", query=params)
 
+    def recall_fused(
+        self,
+        query: str,
+        *,
+        agent_id: Optional[str] = None,
+        limit: int = 6,
+        max_depth: int = 2,
+    ) -> Dict[str, Any]:
+        """``POST /v1/recall/fused`` — multi-signal fused recall (BM25 + importance
+        + recency + graph-proximity). Superseded facts are filtered server-side.
+        Falls back to classic recall if the endpoint is unavailable."""
+        try:
+            return self._request("POST", "/v1/recall/fused", {
+                "q": query,
+                "agent": agent_id or self.agent_id,
+                "limit": limit,
+                "maxDepth": max_depth,
+            })
+        except XmemAPIError:
+            return self.recall(query, agent_id=agent_id, limit=limit)
+
     def graphrag(
         self,
         query: str,

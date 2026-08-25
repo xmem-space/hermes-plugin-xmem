@@ -323,22 +323,47 @@ class XmemMemoryProvider(MemoryProvider):
         if not query or len(query.strip()) < 8:
             return ""
         try:
-            res = self._client.recall(query.strip()[:1000], limit=8)
+            # [v8.1] Prefer the multi-signal fused endpoint (BM25 + importance +
+            # recency + graph-proximity); superseded facts are filtered server-side.
+            res = self._client.recall_fused(query.strip()[:1000], limit=6)
         except XmemAPIError as e:
             logger.debug("xmem prefetch failed: %s", e)
             return ""
         items = res.get("results") or res.get("memories") or []
         if not items:
             return ""
-        lines = ["## xmem Recall"]
-        for m in items[:8]:
-            content = (m.get("content") or m.get("summary") or "").strip()
+
+        # [v8.1] Relevance gate relative to the top hit — never surface weak matches
+        # that would produce forced/aha-killing references.
+        scored = [m for m in items if isinstance(m.get("score"), (int, float))]
+        if scored:
+            top = max((m.get("score") or 0) for m in scored) or 0.0001
+            items = [m for m in items
+                     if not isinstance(m.get("score"), (int, float))
+                     or (m.get("score") or 0) >= top * 0.55]
+        items = items[:5]
+        if not items:
+            return ""
+
+        lines = [
+            "<xmem-memories>",
+            "The following are relevant memories from YOUR long-term memory (via xmem), "
+            "with how long ago each was recorded.",
+            "If any directly informs the user's question, acknowledge it naturally in your "
+            'reply — e.g. "Based on what we worked out ~2 months ago, ...". Only when a '
+            "memory genuinely informs the answer; never force it or invent connections.",
+            "",
+        ]
+        for m in items:
+            content = (m.get("summary") or m.get("content") or "").strip()
             if not content:
                 continue
-            score = m.get("score")
-            tag = f" [score={score:.2f}]" if isinstance(score, (int, float)) else ""
-            lines.append(f"- {content}{tag}")
-        return "\n".join(lines) if len(lines) > 1 else ""
+            age = _format_age(m.get("created") or m.get("created_at"))
+            mtype = m.get("type") or "memory"
+            head = f"{mtype} · {age}" if age else mtype
+            lines.append(f"- [{head}] {content}")
+        lines.append("</xmem-memories>")
+        return "\n".join(lines) if len(lines) > 4 else ""
 
     def sync_turn(self, user_content: str, assistant_content: str, *,
                   session_id: str = "") -> None:
